@@ -1,71 +1,142 @@
-# =============================================
-#  TicketWar – Docker Compose (Development)
-# =============================================
+# ==============================================================================
+# TicketWar – Docker Compose (Single-Host Full Microservices Stack)
+# Sesuai Dokumen Bab 3.3, Bab 4.1 & Lampiran A
+# Mendukung `docker compose up -d --scale worker=5 --scale order-service=4 --no-recreate`
+# ==============================================================================
+
+name: ticketwar
+
+x-service-base: &service-base
+  restart: unless-stopped
+  networks:
+    - ticketwar_net
+  env_file:
+    - .env
+  environment:
+    - DB_BACKEND=postgres
+    - REDIS_BACKEND=redis
+    - DB_COORDINATOR_HOST=pg-coordinator
+    - REDIS_HOST=redis-master
+    - CATALOG_SERVICE_URL=http://catalog-service:5000
+    - TICKET_SERVICE_URL=http://ticket-service:5000
+    - ORDER_SERVICE_URL=http://order-service:5000
+    - AUTH_SERVICE_URL=http://auth-service:5000
+  healthcheck:
+    test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+  depends_on:
+    pg-coordinator:
+      condition: service_healthy
+    redis-master:
+      condition: service_healthy
 
 services:
-  # ---------- Reverse Proxy ----------
-  nginx:
-    image: nginx:1.25-alpine
-    container_name: ticketwar_nginx
+  # ── 1. API Gateway, Load Balancer & Edge CDN (Nginx 1.27 Alpine + Built Vue 3) ──
+  nginx-gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
     ports:
       - "8080:80"
     volumes:
-      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+    networks:
+      - ticketwar_net
+    restart: unless-stopped
     depends_on:
-      frontend:
-        condition: service_started
-      api:
-        condition: service_started
-    networks:
-      - ticketwar_net
-    restart: unless-stopped
+      - auth-service
+      - catalog-service
+      - order-service
+      - ticket-service
 
-  # ---------- Frontend (Vue 3 + Vite) ----------
-  frontend:
+  # ── 2. Auth & Identity Microservice (2 replika awal, Stateless JWT) ────
+  auth-service:
+    <<: *service-base
     build:
-      context: ./frontend
+      context: ./services
       dockerfile: Dockerfile
-    container_name: ticketwar_frontend
-    expose:
-      - "5173"
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules          # anonymous volume – keep installed deps
-    env_file:
-      - .env
-    networks:
-      - ticketwar_net
-    restart: unless-stopped
+      args:
+        SERVICE_NAME: auth
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
 
-  # ---------- API (Flask) ----------
-  api:
+  # ── 3. Event Catalog Microservice (2 replika awal) ─────────────────────
+  catalog-service:
+    <<: *service-base
     build:
-      context: ./api
+      context: ./services
       dockerfile: Dockerfile
-    container_name: ticketwar_api
-    expose:
-      - "8000"
-    ports:
-      - "8000:8000"                # juga expose ke host untuk debug langsung
-    volumes:
-      - ./api:/app
-    env_file:
-      - .env
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - ticketwar_net
-    restart: unless-stopped
+      args:
+        SERVICE_NAME: catalog
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
 
-  # ---------- Redis ----------
-  redis:
+  # ── 4. Order Ingestion Microservice (2–5 replika, scalable) ────────────
+  order-service:
+    <<: *service-base
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+      args:
+        SERVICE_NAME: order
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+
+  # ── 5. Allocation Worker Pool (2–15 replika, auto-scalable) ────────────
+  worker:
+    <<: *service-base
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+      args:
+        SERVICE_NAME: worker
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  # ── 6. Ticket & Audit Microservice (2 replika awal) ────────────────────
+  ticket-service:
+    <<: *service-base
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+      args:
+        SERVICE_NAME: ticket
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  # ── 7. Redis 7 Master (FIFO Queue & Distributed Seat Lock) ─────────────
+  redis-master:
     image: redis:7-alpine
-    container_name: ticketwar_redis
     ports:
       - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redisdata:/data
     healthcheck:
@@ -73,58 +144,76 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
     networks:
       - ticketwar_net
     restart: unless-stopped
 
-  # ---------- Worker (Background Processor) ----------
-  worker:
-    build:
-      context: ./worker
-      dockerfile: Dockerfile
-    container_name: ticketwar_worker
-    volumes:
-      - ./worker:/app
-    env_file:
-      - .env
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - ticketwar_net
-    restart: unless-stopped
-
-  # ---------- Database (PostgreSQL) ----------
-  db:
+  # ── 8. PostgreSQL 16 + Citus Coordinator (WAL Archiving + Shards) ──────
+  pg-coordinator:
     image: postgres:16-alpine
-    container_name: ticketwar_db
     env_file:
       - .env
     ports:
       - "5432:5432"
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - wal_archive:/wal_archive
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 10
       start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1024M
     networks:
       - ticketwar_net
     restart: unless-stopped
 
-# ---------- Named Volumes ----------
+  # ── 9. Autoscaler Dinamis (Monitor Redis Queue & CPU tiap 5 detik) ─────
+  autoscaler:
+    build:
+      context: ./autoscaler
+      dockerfile: Dockerfile
+    environment:
+      - AUTOSCALER_MODE=docker
+      - REDIS_HOST=redis-master
+      - REDIS_PORT=6379
+      - COMPOSE_PROJECT_NAME=ticketwar
+      - QUEUE_MED_THRESHOLD=15
+      - QUEUE_HIGH_THRESHOLD=40
+      - COOLDOWN_CHECKS=4
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - .:/workspace:ro
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    networks:
+      - ticketwar_net
+    restart: unless-stopped
+
 volumes:
   pgdata:
-    driver: local
+  wal_archive:
   redisdata:
-    driver: local
 
-# ---------- Network ----------
 networks:
   ticketwar_net:
     name: ticketwar_net

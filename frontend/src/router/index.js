@@ -34,6 +34,17 @@ const routes = [
     component: () => import('@/views/OrderDetailView.vue'),
     meta: { requiresAuth: true },
   },
+  {
+    path: '/tickets',
+    name: 'my-tickets',
+    component: () => import('@/views/MyTicketsView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
+    path: '/monitor',
+    name: 'monitor',
+    component: () => import('@/views/MonitorView.vue'),
+  },
 ]
 
 const router = createRouter({
@@ -41,7 +52,6 @@ const router = createRouter({
   routes,
 })
 
-// ── Navigation guards ──────────────────────────────────────────────
 router.beforeEach((to) => {
   const auth = useAuthStore()
 
@@ -49,7 +59,6 @@ router.beforeEach((to) => {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
 
-  // Redirect logged-in users away from guest-only pages
   if (to.meta.guest && auth.isLoggedIn) {
     return { name: 'concerts' }
   }

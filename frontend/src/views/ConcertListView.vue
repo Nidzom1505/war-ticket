@@ -12,7 +12,7 @@ const error    = ref('')
 
 onMounted(async () => {
   try {
-    const { data } = await api.get('/concerts')
+    const { data } = await api.get('/catalog/concerts')
     concerts.value = data.concerts || []
   } catch (err) {
     error.value = 'Gagal memuat daftar konser.'

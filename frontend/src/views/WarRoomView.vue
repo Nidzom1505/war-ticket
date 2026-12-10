@@ -42,7 +42,7 @@ function updateCountdown() {
 // ── Lifecycle ────────────────────────────────────────────────────
 onMounted(async () => {
   try {
-    const { data } = await api.get('/concerts')
+    const { data } = await api.get('/catalog/concerts')
     const found = (data.concerts || []).find(c => c.id === Number(route.params.id))
     if (!found) {
       error.value = 'Konser tidak ditemukan'

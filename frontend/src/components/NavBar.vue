@@ -1,6 +1,7 @@
 <script setup>
 import { useAuthStore } from '@/stores/auth'
 import { useRouter } from 'vue-router'
+import { lastTelemetry } from '@/api'
 
 const auth   = useAuthStore()
 const router = useRouter()
@@ -14,18 +15,36 @@ function handleLogout() {
 <template>
   <nav class="bg-white border-b border-gray-200 sticky top-0 z-50">
     <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
-      <div class="flex items-center justify-between h-16">
+      <div class="flex items-center justify-between h-16 gap-3">
 
-        <!-- Logo -->
-        <router-link to="/" class="flex items-center gap-2 group">
-          <span class="text-2xl">🎫</span>
-          <span class="text-xl font-extrabold text-primary-700 group-hover:text-primary-500 transition-colors">
-            TicketWar
-          </span>
-        </router-link>
+        <!-- Logo + Nav Links -->
+        <div class="flex items-center gap-5">
+          <router-link to="/" class="flex items-center gap-2 group">
+            <span class="text-2xl">🎫</span>
+            <span class="text-xl font-extrabold text-primary-700 group-hover:text-primary-500 transition-colors">
+              TicketWar
+            </span>
+          </router-link>
 
-        <!-- Right side -->
+          <div class="hidden md:flex items-center gap-1 text-sm font-medium">
+            <router-link to="/" class="px-3 py-1.5 rounded-lg text-gray-600 hover:bg-gray-100">Konser</router-link>
+            <router-link v-if="auth.isLoggedIn" to="/tickets" class="px-3 py-1.5 rounded-lg text-gray-600 hover:bg-gray-100">Tiket Saya</router-link>
+            <router-link to="/monitor" class="px-3 py-1.5 rounded-lg text-primary-700 bg-primary-50 hover:bg-primary-100 font-semibold">☁️ Panel UAS</router-link>
+          </div>
+        </div>
+
+        <!-- Live Telemetry Pill + Auth -->
         <div class="flex items-center gap-3">
+          <div v-if="lastTelemetry.serverId !== '-'" class="hidden lg:flex items-center gap-1.5 text-[11px] font-mono bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            <span>{{ lastTelemetry.serverId }}</span>
+            <span v-if="lastTelemetry.cacheStatus !== '-'"
+                  class="px-1.5 py-0.2 rounded font-bold"
+                  :class="lastTelemetry.cacheStatus === 'HIT' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'">
+              CDN:{{ lastTelemetry.cacheStatus }}
+            </span>
+          </div>
+
           <template v-if="auth.isLoggedIn">
             <div class="hidden sm:flex items-center gap-2 text-sm text-gray-600">
               <div class="w-8 h-8 rounded-full bg-primary-100 text-primary-700 flex items-center justify-center font-bold text-xs uppercase">

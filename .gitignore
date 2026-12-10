@@ -49,3 +49,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Native runtime database & backup snapshots
+data/

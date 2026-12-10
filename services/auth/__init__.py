@@ -1,0 +1,1 @@
+"""TicketWar Auth Service."""

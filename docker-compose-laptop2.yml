@@ -1,0 +1,126 @@
+# ==============================================================================
+# Lampiran A.1.2 – Konfigurasi Laptop 2 (Backup Server & Shard 2)
+# Jalankan: docker compose -f docker-compose-laptop2.yml up -d --build
+# ==============================================================================
+
+x-service-base: &service-base
+  restart: unless-stopped
+  networks: [ticketwar_net]
+  env_file: [.env]
+  environment:
+    - NODE_ROLE=backup
+    - DB_BACKEND=postgres
+    - REDIS_BACKEND=redis
+    - DB_COORDINATOR_HOST=pg-coordinator-backup
+    - REDIS_HOST=redis-replica
+    - CATALOG_SERVICE_URL=http://catalog-service:5000
+    - TICKET_SERVICE_URL=http://ticket-service:5000
+  healthcheck:
+    test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+
+services:
+  nginx-backup:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    ports: ["8080:80"]
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    deploy:
+      resources: { limits: { cpus: "0.50", memory: 128M } }
+    networks: [ticketwar_net]
+    restart: unless-stopped
+
+  auth-service:
+    <<: *service-base
+    build: { context: ./services, args: { SERVICE_NAME: auth } }
+    deploy:
+      replicas: 2
+      resources: { limits: { cpus: "0.50", memory: 256M } }
+
+  catalog-service:
+    <<: *service-base
+    build: { context: ./services, args: { SERVICE_NAME: catalog } }
+    deploy:
+      replicas: 2
+      resources: { limits: { cpus: "0.50", memory: 256M } }
+
+  order-service:
+    <<: *service-base
+    build: { context: ./services, args: { SERVICE_NAME: order } }
+    deploy:
+      replicas: 2
+      resources: { limits: { cpus: "1.00", memory: 512M } }
+
+  ticket-service:
+    <<: *service-base
+    build: { context: ./services, args: { SERVICE_NAME: ticket } }
+    deploy:
+      replicas: 2
+      resources: { limits: { cpus: "0.50", memory: 256M } }
+
+  worker:
+    <<: *service-base
+    build: { context: ./services, args: { SERVICE_NAME: worker } }
+    deploy:
+      replicas: 2
+      resources: { limits: { cpus: "0.50", memory: 256M } }
+
+  redis-replica:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    command: ["redis-server", "--replicaof", "${LAPTOP1_IP:-192.168.1.10}", "6379"]
+    deploy:
+      resources: { limits: { cpus: "0.50", memory: 256M } }
+    networks: [ticketwar_net]
+    restart: unless-stopped
+
+  pg-coordinator-backup:
+    image: citusdata/citus:12.1-alpine
+    ports: ["5432:5432"]
+    env_file: [.env]
+    environment:
+      - SHARD_NODES=pg-shard1-replica:5432,pg-shard2-primary:5432
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    deploy:
+      resources: { limits: { cpus: "0.50", memory: 512M } }
+    networks: [ticketwar_net]
+    restart: unless-stopped
+
+  pg-shard2-primary:
+    image: citusdata/citus:12.1-alpine
+    ports: ["5433:5432"]
+    env_file: [.env]
+    environment:
+      - REPLICA_TARGET=${LAPTOP1_IP:-192.168.1.10}:5434
+    volumes:
+      - pgdata_shard2:/var/lib/postgresql/data
+    deploy:
+      resources: { limits: { cpus: "1.00", memory: 1024M } }
+    networks: [ticketwar_net]
+    restart: unless-stopped
+
+  pg-shard1-replica:
+    image: citusdata/citus:12.1-alpine
+    ports: ["5434:5432"]
+    env_file: [.env]
+    environment:
+      - PRIMARY_SOURCE=${LAPTOP1_IP:-192.168.1.10}:5433
+    volumes:
+      - pgdata_shard1_rep:/var/lib/postgresql/data
+    deploy:
+      resources: { limits: { cpus: "1.00", memory: 1024M } }
+    networks: [ticketwar_net]
+    restart: unless-stopped
+
+volumes:
+  pgdata_shard2:
+  pgdata_shard1_rep:
+
+networks:
+  ticketwar_net:
+    driver: bridge

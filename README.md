@@ -1,304 +1,126 @@
-# 🎫 TicketWar — Distributed High-Concurrency Ticket War System
+# 🎫 TicketWar — Cloud Microservices Architecture & UAS Ready
 
-> Sistem pemesanan tiket konser terdistribusi dengan arsitektur *non-blocking fast-ingestion* yang dirancang khusus untuk menangani lonjakan trafik tinggi (*flash sale / war tiket*) tanpa kemacetan database (*connection exhaustion*) dan tanpa penjualan kursi ganda (*zero race-condition & anti-overselling*).
+Sistem pemesanan tiket konser terdistribusi (**TicketWar**) berbasis **5 Microservices (DDD)**, **Pure Stateless JWT**, **API Gateway + Load Balancer + Edge CDN Cache**, **Dynamic Horizontal Autoscaling**, **Dynamic Database Sharding (Auto Scale-Out & Scale-In)**, dan **Cross-Node Disaster Recovery (2 PC/Laptop)** sesuai dokumen *Rancangan Arsitektur Cloud Sistem War Tiket*.
 
----
-
-## 📑 Daftar Isi
-
-- [Arsitektur Sistem](#-arsitektur-sistem)
-- [Tech Stack](#-tech-stack)
-- [Struktur Direktori](#-struktur-direktori)
-- [Prasyarat](#-prasyarat)
-- [Panduan Instalasi & Menjalankan](#-panduan-instalasi--menjalankan)
-- [Akun Demo Bawaan](#-akun-demo-bawaan-seed-data)
-- [Panduan Pengujian Beban (Load Testing 1 - 500 VUs)](#-panduan-pengujian-beban-load-testing)
-- [Cara Mengubah Skenario Uji Beban](#-cara-mengubah-skenario-uji-beban)
-- [Cara Mereset Data Transaksi & Kuota](#-cara-mereset-data-transaksi--kuota)
-- [Panduan Modifikasi Kode](#-panduan-modifikasi-kode)
-- [Troubleshooting](#-troubleshooting)
+Bisa dijalankan dengan **2 mode**:
+1. **Mode Native Windows (100% Tanpa Docker)** — cukup Python + Node.js!
+2. **Mode Docker Compose** — sesuai Lampiran A dokumen (`docker-compose.yml`, `docker-compose-laptop1.yml`, `docker-compose-laptop2.yml`).
 
 ---
 
-## 🏛️ Arsitektur Sistem
-
-Saat ribuan pengguna menekan tombol **"AMBIL TIKET SEKARANG"** secara serentak, request **TIDAK** langsung menembak database PostgreSQL. Sistem menggunakan pola **Fast Ingestion Buffer**:
-
-```
-[ Browser / Vue 3 ] 
-        │ (HTTP / WebSocket)
-        ▼
-[ Nginx Gateway / Load Balancer :8080 ]
-        │
-        ├───────────────┬────────────────────────┐
-        ▼               ▼                        ▼
- [ Static / SPA ]  [ Flask API :8000 ]    [ Vite HMR ]
-                        │
-                        ├─► 1. Atomic DECRBY quota:{cat_id} di Redis
-                        │      ├─ Kuota < 0  ──► Return 400 (Sold Out) Langsung!
-                        │      └─ Kuota >= 0 ──► 2. Push ke Redis 'order_queue'
-                        │                           │
-                        └────── Return 202 ◄────────┘ (Non-blocking < 20ms)
-                                     │
-                                     ▼
-                           [ Worker Daemon (Python) ]
-                                     │
-                                     ├─► 3. Ambil order via BLPOP
-                                     ├─► 4. Pasang Redis Distributed Lock kursi
-                                     ├─► 5. Transaksi ACID ke PostgreSQL:
-                                     │       - Insert Orders (paid)
-                                     │       - Generate Tickets & UUID Code
-                                     │       - Update DB available_quota
-                                     │       - Insert Audit Log
-                                     ├─► 6. Lepas Distributed Lock (Lua CAS)
-                                     └─► 7. Cache status order: "completed"
-```
-
----
-
-## 💻 Tech Stack
-
-| Komponen | Teknologi | Keterangan |
-|---|---|---|
-| **Frontend** | Vue 3 (`<script setup>`), Vite, Pinia, Tailwind CSS | SPA reaktif, countdown timer, waiting room polling |
-| **Reverse Proxy** | Nginx 1.25 Alpine | Port host `8080` -> internal route ke frontend & API |
-| **Ingestion API** | Python 3.12, Flask, PyJWT, psycopg2 | Non-blocking validator & queue producer |
-| **In-Memory & Lock** | Redis 7 Alpine | Atomic decrement, FIFO `order_queue`, Distributed Lock |
-| **Worker Daemon** | Python 3.12 Worker Pool | Asynchronous order processor & ACID committer |
-| **Database Persisten**| PostgreSQL 16 Alpine | 6 relasi tabel dengan indeks performa |
-
----
-
-## 📁 Struktur Direktori
+## 🏛️ Struktur Microservices (Sesuai Dokumen Bab III–IV)
 
 ```text
-ticket-konser/
-├── .env                        # Konfigurasi database, Redis, & JWT Secret
-├── docker-compose.yml          # Konfigurasi 6 container Docker & network
-├── README.md                   # Dokumentasi lengkap proyek
-├── reset.ps1                   # Skrip reset cepat kuota & transaksi (PowerShell)
-├── reset.bat                   # Skrip reset cepat kuota (Double-click Windows)
-├── docs/
-│   └── PRD.md                  # Spesifikasi kebutuhan produk
-├── nginx/
-│   └── default.conf            # Konfigurasi reverse proxy & SPA fallback
-├── load-test/
-│   ├── war-test.js             # Skrip uji beban k6 (1 s/d 500 VUs)
-│   └── locustfile.py           # Skrip uji beban alternatif berbasis Locust
-├── frontend/                   # Vue 3 Single Page Application
-│   ├── Dockerfile
-│   ├── package.json
-│   ├── vite.config.js
-│   └── src/
-│       ├── main.js
-│       ├── App.vue
-│       ├── api/                # Axios instance + JWT Interceptor
-│       ├── stores/             # Pinia Auth Store
-│       ├── router/             # Vue Router + Navigation Guard
-│       ├── components/         # NavBar, WaitingModal
-│       └── views/              # Login, Register, ConcertList, WarRoom, OrderDetail
-├── api/                        # Ingestion Backend API (Flask)
-│   ├── Dockerfile
+war-ticket/
+├── services/                         # 5 Microservices + Shared Common Package
+│   ├── Dockerfile                    # Single parameterized Dockerfile (ARG SERVICE_NAME)
 │   ├── requirements.txt
-│   ├── run.py                  # Entrypoint server
-│   └── app/
-│       ├── __init__.py         # App factory & CORS
-│       ├── config.py           # Environment variables loader
-│       ├── extensions.py       # PostgreSQL Pool & Redis client singleton
-│       ├── auth.py             # JWT encode/decode & @jwt_required decorator
-│       └── routes/             # Blueprint: auth, concerts, orders
-├── worker/                     # Asynchronous Background Worker
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   └── worker.py               # BLPOP listener, Distributed Lock, & ACID transaction
-└── postgres/
-    └── init.sql                # DDL skema 6 tabel, indexes, & seed data
+│   ├── common/                       # db.py, shard_manager.py, redis_client.py, auth_middleware.py, app_factory.py
+│   ├── auth/app.py                   # Auth & Identity Context (Pure Stateless JWT, tabel users)
+│   ├── catalog/app.py                # Event Catalog Context (concerts, ticket_categories, /internal/catalog/*)
+│   ├── order/app.py                  # Order Ingestion Context (fast-ingestion, Redis queue, dynamic sharding)
+│   ├── worker/app.py                 # Allocation Worker Pool (BLPOP, distributed seat lock, sharded write)
+│   └── ticket/app.py                 # Ticket & Audit Context (/api/tickets/mine, /internal/tickets, audit_logs)
+├── gateway/nginx.conf                # API Gateway, Load Balancer, Rate Limit, blokir /internal/* (404), Edge CDN Cache
+├── autoscaler/autoscaler.py          # Autoscaler dinamis (Docker API & Native mode)
+├── postgres/                         # init.sql (no cross-domain FK), citus_init.sql, postgresql.conf (WAL/PITR)
+├── backup/                           # backup.sh (pg_dump + AES-256) & drp_sync.py (Cross-Node PC 1 -> PC 2)
+├── native_runner/                    # Runner 100% Tanpa Docker (cluster.py + local_broker.py)
+├── frontend/                         # Vue 3 SPA + Halaman Tiket Saya + Panel Kontrol UAS (/monitor)
+├── load-test/                        # war-test.js (500 VU), stress-test.js (1000 VU), locustfile.py
+├── tests/verify_uas.py               # Skrip verifikasi otomatis seluruh 5 kriteria UAS
+├── docker-compose.yml                # Single-host microservices stack (scalable)
+├── docker-compose-laptop1.yml        # Lampiran A.1.1 (Primary & Shard 1)
+├── docker-compose-laptop2.yml        # Lampiran A.1.2 (Backup & Shard 2)
+└── start-native.ps1                  # Launcher 1-klik tanpa Docker
 ```
 
 ---
 
-## ⚙️ Prasyarat
+## 🚀 Cara Menjalankan TANPA Docker (Windows / Linux)
 
-Sebelum memulai, pastikan perangkat Anda memiliki:
-* **Docker Desktop** (dengan status *Engine running*).
-* **Git** (opsional, untuk clone repositori).
-
----
-
-## 🚀 Panduan Instalasi & Menjalankan
-
-### 1. Clone Repositori
-```bash
-git clone https://github.com/USERNAME/ticket-konser.git
-cd ticket-konser
-```
-
-### 2. Nyalakan Seluruh Sistem dengan Docker Compose
+### 1. Build Frontend (cukup 1x di awal)
 ```powershell
-docker compose up --build -d
+cd frontend
+npm install
+npm run build
+cd ..
 ```
-*(Docker akan mengunduh image dan menyalakan 6 service di latar belakang)*.
 
-### 3. Cek Status Kontainer
+### 2. Jalankan Cluster Native
+**Di PC 1 (Primary):**
 ```powershell
-docker compose ps
+.\start-native.ps1
 ```
-Pastikan seluruh kontainer berikut berjalan:
-* `ticketwar_nginx`
-* `ticketwar_frontend`
-* `ticketwar_api`
-* `ticketwar_worker`
-* `ticketwar_redis` (healthy)
-* `ticketwar_db` (healthy)
+*(Atau langsung: `python native_runner/cluster.py --role primary --port 8080`)*
 
-### 4. Akses Aplikasi di Browser
-
-| Halaman | URL | Keterangan |
-|---|---|---|
-| **Frontend Web** | [http://localhost:8080](http://localhost:8080) | Katalog konser, login, & war room |
-| **API Health Check** | [http://localhost:8080/api/health](http://localhost:8080/api/health) | Verifikasi status API |
-| **Katalog Konser & Kuota** | [http://localhost:8080/api/v1/concerts](http://localhost:8080/api/v1/concerts) | Endpoint JSON konser |
-
----
-
-## 👤 Akun Demo Bawaan (Seed Data)
-
-Database sudah dilengkapi data awal untuk pengujian langsung:
-
-| Role | Username | Password | Hak Akses |
-|---|---|---|---|
-| **Customer** | `johndoe` | `user123` | Mengikuti War Tiket & Melihat E-Ticket |
-| **Event Organizer** | `eo_coldplay` | `eo123` | Monitoring kuota & event |
-| **Administrator** | `admin` | `admin123` | Akses audit & status semua invoice |
-
----
-
-## 🧪 Panduan Pengujian Beban (Load Testing)
-
-Sistem telah diuji sanggup melayani **25.000+ request** dengan lonjakan serentak hingga **500 Virtual Users** tanpa crash (*0% server down*).
-
-### Menjalankan Uji Beban 1 s/d 500 Virtual Users (k6 via Docker)
-
-Jalankan perintah ini di PowerShell tanpa perlu menginstal apa pun di komputer host:
-
+**Di PC 2 (Backup/Failover untuk Uji DRP UAS #5):**
 ```powershell
-docker run --rm -v ${PWD}/load-test:/scripts --network=ticket-konser_ticketwar_net -e TARGET_URL=http://nginx/api/v1 grafana/k6 run /scripts/war-test.js
+.\start-native.ps1 -Role backup
 ```
+*(Pastikan PC 1 & PC 2 di Wi-Fi/LAN/hotspot yang sama, lalu hubungkan URL PC 2 misal `http://192.168.1.20:8080` di menu **Panel UAS → Bagian 5** pada PC 1!)*
 
-### Membaca Hasil Metrik k6:
-* **`tickets_reserved_202`**: Jumlah pesanan yang berhasil mengamankan kuota (tepat sesuai kuota tiket).
-* **`tickets_sold_out_400`**: Jumlah permintaan yang ditolak secara aman oleh Redis setelah tiket habis.
-* **`http_req_failed`**: Menunjukkan kegagalan teknis (error 500 / 502). Nilai yang diharapkan adalah **`0.00%`**.
-* **`reserve_response_time_ms`**: Rata-rata waktu respons transaksi (biasanya < 500ms).
+### 3. Akses Aplikasi & Dashboard UAS
+- **Aplikasi Web**: `http://localhost:8080`
+- **Panel Kontrol & Demo 5 Soal UAS**: `http://localhost:8080/monitor`
+- **Akun Demo**:
+  - Customer: `johndoe` / `user123`
+  - Event Organizer: `eo_coldplay` / `eo123`
+  - Admin: `admin` / `admin123`
 
 ---
 
-## 🛠️ Cara Mengubah Skenario Uji Beban
+## 🧪 Panduan Demo 5 Soal UAS (via `/monitor`)
 
-Buka file **[`load-test/war-test.js`](load-test/war-test.js)**:
+1. **Soal 1 — Manual Scale ke 2 → Login → Matikan Server #1 & #2 → Nyalakan #4 & #5 (Stateless Login)**
+   - Buka `/monitor` → klik **Scale ke 2 (#1 & #2)**.
+   - Login sebagai `johndoe` / `user123`.
+   - Kembali ke `/monitor` → klik **Matikan #1&#2 → Nyalakan #4&#5**.
+   - Klik **Cek Sesi Stateless (`/api/auth/me`)** atau buka `/tickets` / pesan tiket → respons **`200 OK`** dilayani oleh `auth-4`/`auth-5` & diproses worker `#4`/`#5` **tanpa ter-logout**.
 
-### 1. Mengubah Jumlah Virtual Users & Durasi
-Cari bagian `stages`:
-```javascript
-export const options = {
-  stages: [
-    { duration: '10s', target: 50 },   // Naik ke 50 user dalam 10 detik
-    { duration: '20s', target: 200 },  // Naik ke 200 user
-    { duration: '30s', target: 500 },  // Puncak: 500 user serentak
-    { duration: '20s', target: 500 },  // Tahan di 500 user
-    { duration: '10s', target: 0 },    // Turun kembali ke 0
-  ],
-  // ...
-};
-```
-* Untuk menaikkan ke **1000 user**, cukup ganti angka `target: 500` menjadi `target: 1000`.
-* Untuk uji ledakan instan (*spike test*), ubah durasi menjadi pendek, misal `{ duration: '5s', target: 500 }`.
+2. **Soal 2 — Uji CDN**
+   - Di `/monitor` Bagian 2, klik **Purge Cache**, lalu klik **Uji Asset Poster CDN** atau **Uji API Catalog Cache** 2 kali berturut-turut:
+     - Request #1: `X-Cache-Status: MISS` (latensi origin lebih tinggi)
+     - Request #2+: `X-Cache-Status: HIT` (latensi sangat rendah langsung dari Edge Cache)
+   - Bisa juga dicek lewat DevTools (`Network → Response Headers`) atau `curl -I http://localhost:8080/cdn/coldplay-stage.svg`.
 
-### 2. Mengubah Kategori Tiket yang Diuji
-Di fungsi default:
-```javascript
-const payload = JSON.stringify({
-  category_id: 1, // Ganti dengan ID kategori lain (misal: 2 untuk VIP)
-  quantity: 1,    // Jumlah tiket per klik
-});
+3. **Soal 3 — Uji Autoscaling (Auto Nambah & Auto Mengurangi)**
+   - Di `/monitor` Bagian 3, klik **Suntik Beban 45 Antrean** (atau jalankan `locust -f load-test/locustfile.py --host http://localhost:8080`).
+   - Amati jumlah `worker` & `order` **otomatis bertambah (Scale-Out)** saat antrean tinggi, lalu setelah antrean habis & cooldown tercapai akan **otomatis berkurang (Scale-In)** kembali ke 2.
+
+4. **Soal 4 — Uji Dynamic Sharding (Otomatis Menambah & Mengurangi)**
+   - Di `/monitor` Bagian 4:
+     - Klik **Suntik 12 Order** (1–2x hingga melebihi batas 10 baris/shard) → sistem **otomatis menambah `shard_3`** (`shard_3.db`) dan memigrasikan sebagian data ke sana.
+     - Klik **Hapus 10 Order** → saat rata-rata baris turun di bawah ambang batas, sistem **otomatis menguras & menghapus `shard_3`** kembali ke 2 shard tanpa kehilangan sisa data.
+
+5. **Soal 5 — Uji Disaster Recovery (Entri PC 1 → Tunggu 1 Menit → Matikan PC 1 → Cek PC 2)**
+   - Jalankan PC 1 (`--role primary`) dan PC 2 (`--role backup`) di jaringan yang sama.
+   - Di PC 1 `/monitor` Bagian 5, masukkan URL PC 2 (contoh `http://192.168.1.20:8080`) dan aktifkan **Auto-Sync tiap 5 dtk**.
+   - Entri data di PC 1 (daftar user baru / beli tiket / buat konser).
+   - Tunggu 1 menit (terlihat checksum & sync count meningkat), lalu **matikan PC 1** (`Ctrl+C` atau matikan laptop).
+   - Buka `http://<IP-PC-2>:8080` → cek data user baru, pesanan, dan e-ticket **100% lengkap** di PC 2!
+
+---
+
+## ✅ Verifikasi Otomatis
+
+Jalankan seluruh pengujian 5 soal UAS secara otomatis tanpa Docker:
+```powershell
+python tests/verify_uas.py
 ```
 
 ---
 
-## 🔄 Cara Mereset Data Transaksi & Kuota
+## 🐳 Menjalankan dengan Docker Compose (Jika Docker Tersedia)
 
-Setelah selesai uji beban, kuota tiket akan menjadi 0. Anda bisa meresetnya kembali ke kondisi siap uji dalam 1 detik:
-
-### Opsi A: Menggunakan Skrip Cepat (Kontainer Tetap Nyala)
-
-Buka PowerShell dan jalankan:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\reset.ps1 -Cat1Quota 500
+# Single-Host Full Microservices Stack
+docker compose up -d --build
+
+# Manual Scale (Contoh Soal UAS #1)
+docker compose up -d --scale worker=2 --scale order-service=2 --no-recreate
+
+# 2 Laptop (Sesuai Lampiran A.1.1 & A.1.2)
+docker compose -f docker-compose-laptop1.yml up -d --build   # Laptop 1
+docker compose -f docker-compose-laptop2.yml up -d --build   # Laptop 2
 ```
-*(Atau double-click file **`reset.bat`**)*.
-
-Anda juga bisa mengatur kuota berapapun:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\reset.ps1 -Cat1Quota 1000
-```
-
-### Opsi B: Reset Total Pabrik (Menghapus Harddisk Volume Database)
-```powershell
-docker compose down -v
-docker compose up -d
-```
-
----
-
-## 🧩 Panduan Modifikasi Kode
-
-### 1. Menambah Konser atau Kategori Tiket Baru
-Edit file **[`postgres/init.sql`](postgres/init.sql)** pada bagian `SEED DATA`:
-```sql
-INSERT INTO concerts (organizer_id, title, artist, venue, concert_date, status) VALUES
-    (2, 'Konser Baru', 'Nama Artis', 'Stadion Madya', '2026-12-01 20:00:00+07', 'published');
-
-INSERT INTO ticket_categories (concert_id, category_name, price, total_quota, available_quota) VALUES
-    (2, 'Festival A', 850000.00, 100, 100);
-```
-
-### 2. Mengatur Durasi Distributed Lock
-Edit file **[`worker/worker.py`](worker/worker.py)**:
-```python
-LOCK_TTL_MS = 10_000   # 10 detik (durasi lock kursi di Redis)
-```
-
-### 3. Mengatur Endpoint / Port
-* Port Nginx host diatur di **[`docker-compose.yml`](docker-compose.yml)**: `8080:80`.
-* JWT Expiration dan kredensial database diatur di **[`.env`](.env)**.
-
----
-
-## ❓ Troubleshooting
-
-#### 1. Script `.ps1` diblokir Windows ("running scripts is disabled")
-Jalankan perintah ini di PowerShell untuk mengizinkan eksekusi sesi saat ini:
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
-
-#### 2. Error "network ticketwar_net not found" saat load test
-Docker Compose secara default menambahkan prefix nama folder proyek ke nama network. Pastikan menggunakan nama:
-```powershell
---network=ticket-konser_ticketwar_net
-```
-*(Atau cek nama network persisnya dengan `docker network ls`)*.
-
-#### 3. Ingin Melihat Log Antrean Pemrosesan Tiket
-```powershell
-# Memantau Worker mengambil antrean dan locking kursi secara live:
-docker compose logs -f worker
-
-# Memantau Ingestion API:
-docker compose logs -f api
-```
-
----
-
-## 📄 Lisensi
-Proyek ini dibuat untuk keperluan demonstrasi sistem terdistribusi skala tinggi. Bebas digunakan dan dimodifikasi (*MIT License*).

@@ -1,50 +1,46 @@
 """
-TicketWar – Locust Load Testing Script
-Gradual Ramp-Up from 1 to 500 Users with Web UI.
-
-Run with:
-    pip install locust
-    locust -f load-test/locustfile.py --host=http://localhost:8080
-Then open: http://localhost:8089 in your browser.
+TicketWar – Locust Load Test (Microservices Routes, bisa dijalankan di Windows tanpa Docker!).
+Jalankan: locust -f load-test/locustfile.py --host http://localhost:8080
 """
+import random
+from locust import HttpUser, between, task
 
-from locust import HttpUser, task, between, events
 
-
-class TicketWarCustomer(HttpUser):
-    wait_time = between(0.1, 0.5)  # Delay klik pengguna (100ms - 500ms)
-    token = None
+class TicketWarUser(HttpUser):
+    wait_time = between(0.5, 2.0)
 
     def on_start(self):
-        """Dijalankan saat Virtual User pertama kali spawn (Login)."""
         res = self.client.post(
-            "/api/v1/auth/login",
+            "/api/auth/login",
             json={"username": "johndoe", "password": "user123"},
-            name="[Auth] Login",
+            name="/api/auth/login",
         )
         if res.status_code == 200:
-            self.token = res.json().get("token")
+            self.token = res.json().get("token", "")
+        else:
+            self.token = ""
 
-    @task
-    def war_ticket(self):
-        """Simulasi klik tombol 'AMBIL TIKET SEKARANG'."""
-        if not self.token:
-            return
+    @property
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.token}"} if self.token else {}
 
-        headers = {"Authorization": f"Bearer {self.token}"}
-        payload = {"category_id": 1, "quantity": 1}
+    @task(3)
+    def browse_catalog(self):
+        self.client.get("/api/catalog/concerts", headers=self._headers, name="/api/catalog/concerts")
 
+    @task(5)
+    def reserve_ticket(self):
+        cat_id = random.choice([1, 3])
         with self.client.post(
-            "/api/v1/orders/reserve",
-            json=payload,
-            headers=headers,
+            "/api/orders/reserve",
+            json={"category_id": cat_id, "quantity": 1},
+            headers=self._headers,
             catch_response=True,
-            name="[War] Reserve Ticket",
-        ) as response:
-            # 202 Accepted (berhasil dapat tiket) & 400 Bad Request (Sold out) adalah respon valid
-            if response.status_code == 202:
-                response.success()
-            elif response.status_code == 400:
-                response.success()  # Sold out bukan error server
-            else:
-                response.failure(f"HTTP {response.status_code}: {response.text}")
+            name="/api/orders/reserve",
+        ) as resp:
+            if resp.status_code in (202, 400):
+                resp.success()
+
+    @task(2)
+    def check_tickets(self):
+        self.client.get("/api/tickets/mine", headers=self._headers, name="/api/tickets/mine")
